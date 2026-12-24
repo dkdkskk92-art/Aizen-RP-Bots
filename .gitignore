@@ -1,0 +1,5 @@
+.langbot/
+.langbot-unpack/
+.langbot-release.zip
+.env
+__pycache__/
