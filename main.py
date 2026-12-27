@@ -1,64 +1,67 @@
-"""Amina: Telegram bot with a local Qwen model (no Ollama)."""
+"""Amina Telegram bot using Pollinations."""
 import json
 import logging
 import os
-from pathlib import Path
+import re
 import time
 import urllib.error
 import urllib.request
 
-from llama_cpp import Llama
-
-ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "models" / "qwen2.5-0.5b-instruct-q4_k_m.gguf"
-MODEL_URL = ("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/"
-             "resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+KEY = os.getenv("POLLINATIONS_API_KEY")
+MODEL = os.getenv("POLLINATIONS_MODEL", "").strip()
+BASE = "https://gen.pollinations.ai"
 SYSTEM = ("Ты Амина, дружелюбная помощница в Telegram. "
           "Отвечай по-русски, коротко и по делу, обычно 1–3 предложениями.")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
 
-def telegram(method, payload, timeout=40):
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TOKEN}/{method}",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-    )
+def request(url, payload=None, key=None, timeout=10):
+    headers = {"Content-Type": "application/json", "User-Agent": "AminaBot/1.0"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
-            result = json.load(response)
+            return json.load(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Telegram HTTP {exc.code}") from None
+        raise RuntimeError(f"HTTP {exc.code}") from None
     except (OSError, ValueError):
-        raise RuntimeError("Telegram request failed") from None
+        raise RuntimeError("Request failed") from None
+
+
+def telegram(method, payload, timeout=40):
+    result = request(f"https://api.telegram.org/bot{TOKEN}/{method}", payload, timeout=timeout)
     if not result.get("ok"):
         raise RuntimeError("Telegram API error")
     return result["result"]
 
 
-def load_model():
-    MODEL.parent.mkdir(parents=True, exist_ok=True)
-    if not MODEL.exists():
-        temp = MODEL.with_suffix(".part")
-        logging.info("Downloading Qwen model (first startup only)")
-        urllib.request.urlretrieve(MODEL_URL, temp)
-        temp.replace(MODEL)
-    logging.info("Loading local model")
-    model = Llama(model_path=str(MODEL), n_ctx=1024, n_threads=max(1, int(os.getenv("AI_THREADS", "2"))),
-                  n_batch=128, verbose=False)
-    logging.info("Model ready")
-    return model
+def select_model():
+    catalog = request(BASE + "/v1/models?category=text&free=true", key=KEY)
+    models = [m for m in catalog.get("data", [])
+              if not m.get("paid_only") and not m.get("required_safety")
+              and not m.get("agent") and not m.get("is_agent")]
+    if MODEL:
+        if not any(m["id"] == MODEL or MODEL in m.get("aliases", []) for m in models):
+            raise RuntimeError("POLLINATIONS_MODEL not in free text catalog")
+        return MODEL
+    if not models:
+        raise RuntimeError("No free text models available")
+    # Prefer healthy, non-reasoning models for short replies.
+    models.sort(key=lambda m: (m.get("health", {}).get("status") != "healthy",
+                               bool(m.get("reasoning")), m["id"]))
+    return models[0]["id"]
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("Set BOT_TOKEN in Bothost environment variables")
+    if not TOKEN or not KEY:
+        raise RuntimeError("Set BOT_TOKEN and POLLINATIONS_API_KEY in environment")
     bot = telegram("getMe", {})
-    username = bot["username"].lower()
-    model = load_model()
+    model = select_model()
+    logging.info("Amina ready; model: %s", model)
     offset = 0
-    logging.info("Amina is listening")
     while True:
         try:
             updates = telegram("getUpdates", {"offset": offset, "timeout": 25,
@@ -71,23 +74,23 @@ def main():
                     continue
                 chat = msg["chat"]
                 reply = msg.get("reply_to_message", {}).get("from", {}).get("id") == bot["id"]
-                if chat["type"] != "private" and not reply and ("@" + username) not in content.lower():
+                if chat["type"] != "private" and not reply and not re.match(r"^амина(?:\b|[,.!?])", content, re.I):
                     continue
-                content = content[:1000]
                 try:
                     start = time.monotonic()
-                    result = model.create_chat_completion(
-                        messages=[{"role": "system", "content": SYSTEM},
-                                  {"role": "user", "content": content}],
-                        max_tokens=64, temperature=0.7,
-                    )
+                    result = request(BASE + "/v1/chat/completions", {
+                        "model": model,
+                        "messages": [{"role": "system", "content": SYSTEM},
+                                     {"role": "user", "content": content[:1000]}],
+                        "max_tokens": 100, "stream": False
+                    }, key=KEY, timeout=8)
                     answer = (result["choices"][0]["message"]["content"] or "").strip()
                     logging.info("Generation: %.2f seconds", time.monotonic() - start)
                     if answer:
-                        telegram("sendMessage", {"chat_id": chat["id"], "text": answer,
+                        telegram("sendMessage", {"chat_id": chat["id"], "text": answer[:4000],
                                                 "reply_parameters": {"message_id": msg["message_id"]}})
                 except Exception as exc:
-                    logging.warning("Reply failed: %s", type(exc).__name__)
+                    logging.warning("Reply failed: %s", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
         except Exception as exc:
             logging.warning("Polling failed: %s", type(exc).__name__)
             time.sleep(3)
