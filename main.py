@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 KEY = os.getenv("POLLINATIONS_API_KEY")
-MODEL = "openai/gpt-5-nano"
+MODEL = "nvidia/nemotron-3.5-lightning"
 BASE = "https://gen.pollinations.ai"
 SYSTEM = (
     "Ты Амина, дружелюбная собеседница в Telegram. Отвечай на русском, "
@@ -48,13 +48,14 @@ def telegram(method, payload, timeout=40):
 
 
 def check_model():
-    catalog = request(BASE + "/v1/models?category=text&free=true", key=KEY)
+    catalog = request(BASE + "/v1/models?category=text", key=KEY)
     models = catalog.get("data", [])
     for m in models:
         if m.get("id") == MODEL or MODEL in (m.get("aliases") or []):
-            if not (m.get("paid_only") or m.get("required_safety") or m.get("agent") or m.get("is_agent")):
-                return
-    raise RuntimeError("GPT-5 Nano not in free text catalog; no paid fallback")
+            if m.get("paid_only") or m.get("agent") or m.get("is_agent"):
+                raise RuntimeError("Nemotron is not available for Quest text generation")
+            return
+    raise RuntimeError("Nemotron 3.5 Lightning not found in text catalog")
 
 
 def normalized(s):
