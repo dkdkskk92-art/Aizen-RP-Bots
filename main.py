@@ -6,14 +6,23 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict, deque
+from difflib import SequenceMatcher
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 KEY = os.getenv("POLLINATIONS_API_KEY")
-MODEL = os.getenv("POLLINATIONS_MODEL", "").strip()
+MODEL = "openai/gpt-5-nano"
 BASE = "https://gen.pollinations.ai"
-SYSTEM = ("Ты Амина, дружелюбная помощница в Telegram. "
-          "Отвечай по-русски, коротко и по делу, обычно 1–3 предложениями.")
+SYSTEM = (
+    "Ты Амина, дружелюбная собеседница в Telegram. Отвечай на русском, "
+    "естественно и по смыслу последнего сообщения, обычно 1–3 короткими предложениями. "
+    "Учитывай историю разговора. Не повторяй свои предыдущие ответы, приветствия, "
+    "эмодзи и фразы без необходимости. Не приписывай собеседнику доверие или чувства. "
+    "Если сообщение непонятно, коротко уточни. Не называй себя Айзеном."
+)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+histories = OrderedDict()
+MAX_DIALOGS = 500
 
 
 def request(url, payload=None, key=None, timeout=10):
@@ -38,29 +47,65 @@ def telegram(method, payload, timeout=40):
     return result["result"]
 
 
-def select_model():
+def check_model():
     catalog = request(BASE + "/v1/models?category=text&free=true", key=KEY)
-    models = [m for m in catalog.get("data", [])
-              if not m.get("paid_only") and not m.get("required_safety")
-              and not m.get("agent") and not m.get("is_agent")]
-    if MODEL:
-        if not any(m["id"] == MODEL or MODEL in m.get("aliases", []) for m in models):
-            raise RuntimeError("POLLINATIONS_MODEL not in free text catalog")
-        return MODEL
-    if not models:
-        raise RuntimeError("No free text models available")
-    # Prefer healthy, non-reasoning models for short replies.
-    models.sort(key=lambda m: (m.get("health", {}).get("status") != "healthy",
-                               bool(m.get("reasoning")), m["id"]))
-    return models[0]["id"]
+    models = catalog.get("data", [])
+    for m in models:
+        if m.get("id") == MODEL or MODEL in (m.get("aliases") or []):
+            if not (m.get("paid_only") or m.get("required_safety") or m.get("agent") or m.get("is_agent")):
+                return
+    raise RuntimeError("GPT-5 Nano not in free text catalog; no paid fallback")
+
+
+def normalized(s):
+    return " ".join(re.findall(r"[\w]+", s.lower().replace("ё", "е")))
+
+
+def repeated(answer, history):
+    a = normalized(answer)
+    if not a:
+        return True
+    for msg in history:
+        if msg["role"] != "assistant":
+            continue
+        b = normalized(msg["content"])
+        if a == b or (min(len(a), len(b)) >= 25 and SequenceMatcher(None, a, b).ratio() >= 0.78):
+            return True
+    return False
+
+
+def history_for(key):
+    if key not in histories:
+        if len(histories) >= MAX_DIALOGS:
+            histories.popitem(last=False)
+        histories[key] = deque(maxlen=10)
+    histories.move_to_end(key)
+    return histories[key]
+
+
+def generate(content, history):
+    messages = [{"role": "system", "content": SYSTEM}, *history,
+                {"role": "user", "content": content}]
+    for attempt in range(2):
+        result = request(BASE + "/v1/chat/completions", {
+            "model": MODEL, "messages": messages, "max_tokens": 200, "stream": False
+        }, key=KEY, timeout=8)
+        answer = (result["choices"][0]["message"].get("content") or "").strip()
+        if answer and not repeated(answer, history):
+            return answer[:4000]
+        if attempt == 0:
+            messages.append({"role": "system", "content":
+                "Предыдущий вариант был пустым или слишком похож на старые ответы. "
+                "Ответь иначе, конкретно на последнее сообщение пользователя."})
+    return None
 
 
 def main():
     if not TOKEN or not KEY:
-        raise RuntimeError("Set BOT_TOKEN and POLLINATIONS_API_KEY in environment")
+        raise RuntimeError("Set BOT_TOKEN and POLLINATIONS_API_KEY")
     bot = telegram("getMe", {})
-    model = select_model()
-    logging.info("Amina ready; model: %s", model)
+    check_model()
+    logging.info("Amina ready; model: %s", MODEL)
     offset = 0
     while True:
         try:
@@ -70,25 +115,25 @@ def main():
                 offset = update["update_id"] + 1
                 msg = update.get("message", {})
                 content = msg.get("text", "").strip()
-                if not content or content.startswith("/") or msg.get("from", {}).get("is_bot"):
+                sender = msg.get("from", {})
+                if not content or content.startswith("/") or sender.get("is_bot") or not sender.get("id"):
                     continue
                 chat = msg["chat"]
                 reply = msg.get("reply_to_message", {}).get("from", {}).get("id") == bot["id"]
                 if chat["type"] != "private" and not reply and not re.match(r"^амина(?:\b|[,.!?])", content, re.I):
                     continue
+                history = history_for((chat["id"], sender["id"]))
                 try:
                     start = time.monotonic()
-                    result = request(BASE + "/v1/chat/completions", {
-                        "model": model,
-                        "messages": [{"role": "system", "content": SYSTEM},
-                                     {"role": "user", "content": content[:1000]}],
-                        "max_tokens": 100, "stream": False
-                    }, key=KEY, timeout=8)
-                    answer = (result["choices"][0]["message"]["content"] or "").strip()
+                    answer = generate(content[:1000], history)
                     logging.info("Generation: %.2f seconds", time.monotonic() - start)
                     if answer:
-                        telegram("sendMessage", {"chat_id": chat["id"], "text": answer[:4000],
+                        telegram("sendMessage", {"chat_id": chat["id"], "text": answer,
                                                 "reply_parameters": {"message_id": msg["message_id"]}})
+                        history.append({"role": "user", "content": content[:1000]})
+                        history.append({"role": "assistant", "content": answer})
+                    else:
+                        logging.warning("Empty or repeated answer; skipped")
                 except Exception as exc:
                     logging.warning("Reply failed: %s", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
         except Exception as exc:
